@@ -68,7 +68,9 @@ def load_vocoder(name: Literal["vocos", "hift"] = "vocos") -> torch.nn.Module:
     if name == "vocos":
         from vocos import Vocos
 
-        model = Vocos.from_pretrained("charactr/vocos-mel-24khz")
+        model = Vocos.from_pretrained(
+            "charactr/vocos-mel-24khz", revision="0feb3fdd929bcd6649e0e7c5a688cf7dd012ef21"
+        )
         model = model.eval()
         return model
     elif name == "hift":

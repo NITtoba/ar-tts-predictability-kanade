@@ -1,5 +1,25 @@
 # Kanade: A Simple Disentangled Tokenizer for Spoken Language Modeling
 
+
+このリポジトリは、音声トークンの表現が音声合成の安定性に与える影響を調べる実験 `ar-tts-predictability` のために、小笠原海斗が改変したフォークです。
+実験では、学習用の音声をトークン列に変換し、モデルが生成したトークン列を音声に戻すために Kanade を使います。
+
+**フォーク元** [frothywater/kanade-tokenizer](https://github.com/frothywater/kanade-tokenizer)<br>
+**基点コミット** [`961f20b`](https://github.com/frothywater/kanade-tokenizer/commit/961f20bf892c59f391d0b6c5f7b88e70ed919b99)
+
+長さの異なる音声をまとめてトークン化できるように、`encode_batch` を追加しました。
+音声を同じ長さにそろえて入力する際に、元の長さも渡すことで、音声ごとに有効な範囲を区別し、トークン数を返します。
+使い方は [デモノートブック](demo.ipynb) に追記しました。
+`module/transformer.py` では、推論時のドロップアウトを無効にし、マスクが渡されたときは FlashAttention の代わりに PyTorch の SDPA を使うようにしました。
+
+波形の合成に使う Vocos の重みは、再実行時にも同じ版を取得できるようにリビジョンを固定しました。
+
+<br><br><br><br><br><br><br><br><br>
+
+---
+
+<br>
+
 [Paper](https://arxiv.org/abs/2602.00594) &ensp;
 [Code](https://github.com/frothywater/kanade-tokenizer) &ensp;
 [Demo](https://frothywater.github.io/kanade-tokenizer/) &ensp;
@@ -35,30 +55,6 @@ Kanade is a single-layer disentangled speech tokenizer that extracts compact tok
 | [`kanade-25hz`](https://huggingface.co/frothywater/kanade-25hz)             | 25 Hz      | 12800      | 341 bps  | LibriTTS   | WavLM-base+ | Vocos 24kHz | 118M       |
 | [`kanade-25hz-clean`](https://huggingface.co/frothywater/kanade-25hz-clean) | 25 Hz      | 12800      | 341 bps  | LibriTTS-R | WavLM-base+ | HiFT 24kHz  | 142M       |
 
-## Installation
-
-For simple inference, you can install Kanade tokenizer to your virtual environment:
-
-```bash
-# In your own project's virtual environment
-uv add git+https://github.com/frothywater/kanade-tokenizer
-# or using pip
-pip install git+https://github.com/frothywater/kanade-tokenizer
-```
-
-If you want to train the model, you can directly work in the repository after installing the dependencies (with extra `train` dependencies):
-
-```bash
-git clone https://github.com/frothywater/kanade-tokenizer
-cd kanade-tokenizer
-uv sync --extra train
-# or using pip
-pip install -e ".[train]"
-```
-
-> [!IMPORTANT]
-> We use [FlashAttention](https://github.com/Dao-AILab/flash-attention) for efficient local window attention in our training. We recommend installing it following the instructions in their repository to get the best performance and the closest match to our setup. The model will fall back to regular PyTorch SDPA implementation if FlashAttention is not available. In this case, we cannot guarantee the same quality as reported in the paper.  
-> If using uv, you can install FlashAttention like: `uv pip install flash-attn --no-build-isolation`. (Ensure `ninja` is installed in your system or the build will be very slow.)
 
 ## Usage
 
@@ -88,6 +84,19 @@ mel_spectrogram = model.decode(
 
 # Resynthesize waveform using vocoder
 resynthesized_waveform = vocode(vocoder, mel_spectrogram.unsqueeze(0)) # (1, samples)
+```
+
+For batched content encoding with variable-length audio waveforms, pad the waveforms to the same length and pass their original lengths to `encode_batch`:
+
+```python
+# Padded batch audio (B, samples)
+waveforms = ...
+lengths = torch.tensor([audio_1_length, audio_2_length], device=waveforms.device)
+
+# Extract batched content features
+features = model.encode_batch(waveforms, lengths)
+content_token_indices = features.content_token_indices # (B, max_seq_len)
+content_lengths = features.content_lengths # (B,)
 ```
 
 For more routines such as voice conversion, please refer to the `demo.ipynb` notebook.

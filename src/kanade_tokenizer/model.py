@@ -49,6 +49,7 @@ class KanadeModelConfig:
 class KanadeFeatures:
     content_embedding: torch.Tensor | None = None  # (seq_len, dim)
     content_token_indices: torch.Tensor | None = None  # (seq_len,)
+    content_lengths: torch.Tensor | None = None  # (B,)
     global_embedding: torch.Tensor | None = None  # (dim,)
 
 
@@ -207,58 +208,102 @@ class KanadeModel(nn.Module):
             mixed_features = features[layers[0] - 1]
         return mixed_features
 
-    def _normalize_ssl_features(self, features: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    def _normalize_ssl_features(
+        self, features: torch.Tensor, lengths: torch.Tensor | None = None, eps: float = 1e-8
+    ) -> torch.Tensor:
         if not self.config.normalize_ssl_features:
             return features
 
-        # Compute mean and std across time steps for each sample and feature dimension
-        mean = torch.mean(features, dim=1, keepdim=True)  # (B, 1, C)
-        std = torch.std(features, dim=1, keepdim=True)  # (B, 1, C)
-        return (features - mean) / (std + eps)
+        if lengths is None:
+            # Compute mean and std across time steps for each sample and feature dimension
+            mean = torch.mean(features, dim=1, keepdim=True)  # (B, 1, C)
+            std = torch.std(features, dim=1, keepdim=True)  # (B, 1, C)
+            return (features - mean) / (std + eps)
+
+        # Normalize each valid sequence using the same operations as the single-item path.
+        normalized_features = []
+        max_length = features.size(1)
+        for feature, length in zip(features, lengths.tolist()):
+            feature = feature[:length].unsqueeze(0)
+            mean = torch.mean(feature, dim=1, keepdim=True)  # (1, 1, C)
+            std = torch.std(feature, dim=1, keepdim=True)  # (1, 1, C)
+            feature = (feature - mean) / (std + eps)
+            feature = F.pad(feature, (0, 0, 0, max_length - length))
+            normalized_features.append(feature)
+
+        return torch.cat(normalized_features, dim=0)
 
     def forward_ssl_features(
-        self, waveform: torch.Tensor, padding: int | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self,
+        waveform: torch.Tensor,
+        padding: int | None = None,
+        lengths: torch.Tensor | None = None,
+        return_lengths: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Forward pass to extract SSL features. (B, T, C)
         Args:
             waveform: Input waveform tensor of shape (B, channels, samples)
             padding: Optional padding to apply on both sides of the waveform. This is useful to ensure
                      that the SSL feature extractor produces consistent output lengths.
+            lengths: Optional waveform lengths for each batch item.
+            return_lengths: Whether to return SSL feature lengths.
         Returns:
             local_ssl_features: Local SSL features for local branch. (B, T, C)
             global_ssl_features: Global SSL features for global branch. (B, T, C)
+            feature_lengths: SSL feature lengths for each batch item. (B,)
         """
         # Prepare input waveform
         if waveform.dim() == 3:
             waveform = waveform.squeeze(1)
 
         # 1. Extract SSL features
-        if padding > 0:
+        if padding is not None and padding > 0:
             waveform = F.pad(waveform, (padding, padding), mode="constant")
+            if lengths is not None:
+                lengths = lengths + 2 * padding
 
         with torch.no_grad():
-            ssl_features = self.ssl_feature_extractor(waveform)
+            if lengths is not None or return_lengths:
+                ssl_features, feature_lengths = self.ssl_feature_extractor(
+                    waveform, lengths=lengths, return_lengths=True
+                )
+            else:
+                ssl_features = self.ssl_feature_extractor(waveform)
 
         local_ssl_features = self._process_ssl_features(ssl_features, self.local_ssl_layers)
-        local_ssl_features = self._normalize_ssl_features(local_ssl_features)
+        local_ssl_features = self._normalize_ssl_features(
+            local_ssl_features, feature_lengths if lengths is not None else None
+        )
 
         global_ssl_features = self._process_ssl_features(ssl_features, self.global_ssl_layers)
 
+        if return_lengths:
+            return local_ssl_features, global_ssl_features, feature_lengths
         return local_ssl_features, global_ssl_features
 
     def forward_content(
-        self, local_ssl_features: torch.Tensor
+        self, local_ssl_features: torch.Tensor, lengths: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None:
         """Forward pass to extract content embeddings from the local branch.
         Args:
             local_ssl_features: Local SSL features tensor of shape (B, T, C)
+            lengths: Optional valid lengths for each batch item.
         Returns:
             local_quantized: Quantized local embeddings. (B, T/factor, C)
             indices: Content token indices. (B, T/factor)
             ssl_recon: Reconstructed SSL features (if feature decoder is present). (B, T, C)
             perplexity: Quantizer perplexity (if feature decoder is present). Scalar tensor.
         """
-        local_encoded = self.local_encoder(local_ssl_features)
+        mask = None
+        valid = None
+        if lengths is not None:
+            valid = torch.arange(local_ssl_features.size(1), device=local_ssl_features.device).unsqueeze(0)
+            valid = valid < lengths.unsqueeze(1)
+            mask = valid.unsqueeze(1).expand(-1, local_ssl_features.size(1), -1)
+
+        local_encoded = self.local_encoder(local_ssl_features, mask=mask)
+        if valid is not None:
+            local_encoded = local_encoded.masked_fill(~valid.unsqueeze(-1), 0.0)
 
         # Downsample temporally if needed: (B, T, C) -> (B, T/factor, C)
         if self.downsample_factor > 1:
@@ -415,7 +460,7 @@ class KanadeModel(nn.Module):
             return_content (bool): Whether to extract content features.
             return_global (bool): Whether to extract global features.
         Returns:
-            dict[str, torch.Tensor]: Extracted features.
+            KanadeFeatures: Extracted features.
         """
         audio_length = waveform.size(0)
         padding = self._calculate_waveform_padding(audio_length)
@@ -431,6 +476,43 @@ class KanadeModel(nn.Module):
             if return_global:
                 global_embedding = self.forward_global(global_ssl_features)
                 result.global_embedding = global_embedding.squeeze(0)  # (dim,)
+
+        return result
+
+    @torch.inference_mode()
+    def encode_batch(self, waveforms: torch.Tensor, lengths: torch.Tensor) -> KanadeFeatures:
+        """Extract content features from variable-length batched audio using Kanade model.
+        Args:
+            waveforms (torch.Tensor): Padded input audio waveform tensor (B, samples).
+                The sample rate should match model config.
+            lengths (torch.Tensor): Original waveform lengths before batch padding. (B,)
+        Returns:
+            KanadeFeatures: Extracted content features and valid content lengths.
+        """
+        padded_waveforms = []
+        padded_lengths = []
+        for waveform, audio_length in zip(waveforms, lengths.tolist()):
+            padding = self._calculate_waveform_padding(audio_length)
+            waveform = waveform[:audio_length]
+            if padding > 0:
+                waveform = F.pad(waveform, (padding, padding), mode="constant")
+            padded_waveforms.append(waveform)
+            padded_lengths.append(waveform.size(-1))
+
+        max_length = max(padded_lengths)
+        waveforms = torch.stack([F.pad(waveform, (0, max_length - waveform.size(-1))) for waveform in padded_waveforms])
+        padded_lengths = torch.tensor(padded_lengths, device=waveforms.device)
+
+        local_ssl_features, _, feature_lengths = self.forward_ssl_features(
+            waveforms, lengths=padded_lengths, return_lengths=True
+        )
+
+        result = KanadeFeatures()
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
+            content_embedding, token_indices, _, _ = self.forward_content(local_ssl_features, lengths=feature_lengths)
+            result.content_embedding = content_embedding  # (B, seq_len, dim)
+            result.content_token_indices = token_indices  # (B, seq_len)
+            result.content_lengths = feature_lengths // self.downsample_factor  # (B,)
 
         return result
 

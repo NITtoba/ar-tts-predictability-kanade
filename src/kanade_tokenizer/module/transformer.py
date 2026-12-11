@@ -147,9 +147,7 @@ class Attention(nn.Module):
             xq = apply_rotary_emb(xq, freqs_cis=freqs_cis[:seqlen])
             xk = apply_rotary_emb(xk, freqs_cis=freqs_cis[:seqlen])
 
-        if self.use_flash_attention and FLASH_ATTN_AVAILABLE:
-            assert mask is None, "Flash attention does not support arbitrary masking."
-
+        if self.use_flash_attention and FLASH_ATTN_AVAILABLE and mask is None:
             # Flash Attention
             window_size = (self.window_per_side, self.window_per_side) if self.use_local_attention else (-1, -1)
             output = flash_attn_func(
@@ -171,7 +169,7 @@ class Attention(nn.Module):
                 xk.transpose(1, 2),  # (bsz, n_heads, seqlen, head_dim)
                 xv.transpose(1, 2),  # (bsz, n_heads, seqlen, head_dim)
                 attn_mask=attn_mask,  # (bsz, n_heads, seqlen, seqlen) boolean mask
-                dropout_p=self.dropout,
+                dropout_p=(self.dropout if self.training else 0.0),
                 scale=self.scale,
             ).transpose(1, 2)  # (bsz, seqlen, n_heads, head_dim)
 

@@ -1,5 +1,6 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import torchaudio
 import torchaudio.pipelines as pipelines
 from torchaudio.models.wav2vec2 import Wav2Vec2Model
@@ -93,13 +94,59 @@ class SSLFeatureExtractor(nn.Module):
         """
         if waveform.dim() == 1:
             waveform = waveform.unsqueeze(0)
-        # Resample if needed
-        if self.resampler is not None:
-            waveform = self.resampler(waveform)
 
-        features, feature_lengths = self.model.extract_features(
-            waveform, lengths, num_layers=num_layers or self.output_layer
-        )
+        if lengths is None:
+            # Resample if needed
+            if self.resampler is not None:
+                waveform = self.resampler(waveform)
+
+            features, feature_lengths = self.model.extract_features(
+                waveform, num_layers=num_layers or self.output_layer
+            )
+        else:
+            # Run the convolutional frontend independently so its GroupNorm is not affected by batch padding.
+            conv_features = []
+            feature_lengths = []
+            for item, length in zip(waveform, lengths.tolist()):
+                item = item[:length]
+                if self.resampler is not None:
+                    item = self.resampler(item)
+
+                item_features, _ = self.model.feature_extractor(item.unsqueeze(0), None)
+                item_features = item_features.squeeze(0)
+                conv_features.append(item_features)
+                feature_lengths.append(item_features.size(0))
+
+            max_length = max(feature_lengths)
+            conv_features = torch.stack(
+                [F.pad(item, (0, 0, 0, max_length - item.size(0))) for item in conv_features]
+            )
+            feature_lengths = torch.tensor(feature_lengths, device=conv_features.device)
+
+            # WavLM expects padding through key_padding_mask rather than attention_mask.
+            encoder = self.model.encoder
+            x = encoder.feature_projection(conv_features)
+            padding_mask = (
+                torch.arange(max_length, device=feature_lengths.device).expand(len(feature_lengths), max_length)
+                >= feature_lengths[:, None]
+            )
+            x[padding_mask] = 0.0
+
+            transformer = encoder.transformer
+            x = transformer._preprocess(x)
+            features = []
+            position_bias = None
+            max_layers = num_layers or self.output_layer
+            for layer in transformer.layers:
+                x, position_bias = layer(
+                    x,
+                    attention_mask=None,
+                    position_bias=position_bias,
+                    key_padding_mask=padding_mask,
+                )
+                features.append(x)
+                if len(features) >= max_layers:
+                    break
 
         if return_lengths:
             return features, feature_lengths
